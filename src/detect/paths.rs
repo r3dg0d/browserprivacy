@@ -42,11 +42,7 @@ pub fn discover_profiles(include_flatpak: bool, extra_roots: &[String]) -> Vec<P
             for (app_id, label, is_ff) in flatpak_map {
                 let base = flatpak.join(app_id);
                 if is_ff {
-                    push_firefox(
-                        &mut profiles,
-                        &base.join(".mozilla/firefox"),
-                        label,
-                    );
+                    push_firefox(&mut profiles, &base.join(".mozilla/firefox"), label);
                 } else {
                     // Chromium flatpak config often under config/<name>
                     let config = base.join("config");
@@ -206,10 +202,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let prof = dir.path().join("abcd.default");
         fs::create_dir_all(&prof).unwrap();
-        let ini = format!(
-            "[Profile0]\nName=default\nIsRelative=1\nPath=abcd.default\n"
-        );
-        let paths = parse_firefox_profiles_ini(&ini, dir.path());
+        let ini = "[Profile0]\nName=default\nIsRelative=1\nPath=abcd.default\n";
+        let paths = parse_firefox_profiles_ini(ini, dir.path());
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], prof);
     }

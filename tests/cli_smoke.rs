@@ -71,5 +71,7 @@ fn audit_with_fake_chromium_profile() {
         .args(["--json", "audit"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("dns_over_https").or(predicate::str::contains("DoH").not()));
+        .stdout(
+            predicate::str::contains("dns_over_https").or(predicate::str::contains("DoH").not()),
+        );
 }

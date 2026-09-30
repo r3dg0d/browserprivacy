@@ -31,8 +31,9 @@ pub fn run(out: &OutputOpts, cfg: &AppConfig, dry_run: bool) -> Result<()> {
     summary.dedup();
     let report = FullReport {
         generated_at: Utc::now().to_rfc3339(),
-        disclaimer: "Informational privacy audit only. Does not extract passwords, cookies, or tokens."
-            .into(),
+        disclaimer:
+            "Informational privacy audit only. Does not extract passwords, cookies, or tokens."
+                .into(),
         profile_count: audits.len(),
         audits: audits.clone(),
         summary_suggestions: summary,

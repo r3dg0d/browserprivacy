@@ -35,7 +35,10 @@ pub fn format_human(audits: &[crate::profile::types::ProfileAudit]) -> String {
             a.profile.path.display()
         ));
         if let Some(w) = &a.webrtc {
-            s.push_str(&format!("  WebRTC: {} = {} ({})\n", w.key, w.value, w.source));
+            s.push_str(&format!(
+                "  WebRTC: {} = {} ({})\n",
+                w.key, w.value, w.source
+            ));
         } else {
             s.push_str("  WebRTC: (not found)\n");
         }
@@ -45,7 +48,10 @@ pub fn format_human(audits: &[crate::profile::types::ProfileAudit]) -> String {
             s.push_str("  DoH: (not found)\n");
         }
         if let Some(p) = &a.proxy {
-            s.push_str(&format!("  Proxy: {} = {} ({})\n", p.key, p.value, p.source));
+            s.push_str(&format!(
+                "  Proxy: {} = {} ({})\n",
+                p.key, p.value, p.source
+            ));
         }
         if let Some(c) = &a.cookie_policy {
             s.push_str(&format!(

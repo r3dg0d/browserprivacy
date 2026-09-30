@@ -32,7 +32,8 @@ pub fn audit_firefox(profile: &ProfileRef) -> Result<ProfileAudit> {
             })
     };
 
-    audit.webrtc = get("media.peerconnection.enabled").or_else(|| get("media.peerconnection.ice.default_address_only"));
+    audit.webrtc = get("media.peerconnection.enabled")
+        .or_else(|| get("media.peerconnection.ice.default_address_only"));
     audit.doh = get("network.trr.mode").or_else(|| get("network.trr.uri"));
     audit.proxy = get("network.proxy.type");
     audit.cookie_policy = get("network.cookie.cookieBehavior");
@@ -140,11 +141,7 @@ fn read_firefox_extensions(profile: &Path) -> Vec<ExtensionInfo> {
                     .and_then(|d| d.get("name"))
                     .and_then(|x| x.as_str())
                     .map(str::to_string)
-                    .or_else(|| {
-                        a.get("name")
-                            .and_then(|x| x.as_str())
-                            .map(str::to_string)
-                    }),
+                    .or_else(|| a.get("name").and_then(|x| x.as_str()).map(str::to_string)),
                 version: a
                     .get("version")
                     .and_then(|x| x.as_str())
@@ -183,7 +180,10 @@ fn firefox_suggestions(audit: &ProfileAudit) -> Vec<String> {
         }
     }
     s.push("Review extension inventory; remove unused add-ons.".into());
-    s.push("Never audit Login Data / key4.db / cookies.sqlite values with this tool — by design.".into());
+    s.push(
+        "Never audit Login Data / key4.db / cookies.sqlite values with this tool — by design."
+            .into(),
+    );
     s
 }
 
@@ -199,7 +199,10 @@ user_pref("network.trr.mode", 2);
 user_pref("network.cookie.cookieBehavior", 5);
 "#;
         let m = parse_prefs_js(content);
-        assert_eq!(m.get("media.peerconnection.enabled").map(|s| s.as_str()), Some("false"));
+        assert_eq!(
+            m.get("media.peerconnection.enabled").map(|s| s.as_str()),
+            Some("false")
+        );
         assert_eq!(m.get("network.trr.mode").map(|s| s.as_str()), Some("2"));
     }
 }
