@@ -35,6 +35,9 @@ struct Cli {
     config: Option<PathBuf>,
     #[arg(long, global = true)]
     dry_run: bool,
+    /// Include site names in permission results (redacted by default)
+    #[arg(long, global = true)]
+    show_sites: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -97,10 +100,13 @@ fn main() -> Result<()> {
     let _ = paths.ensure_all();
     let cfg = AppConfig::load(Some(&cfg_path))?;
 
+    let opts = profile::types::AuditOptions {
+        show_sites: cli.show_sites,
+    };
     match command {
-        Commands::Audit => commands::audit::run(&out, &cfg, cli.dry_run)?,
+        Commands::Audit => commands::audit::run(&out, &cfg, cli.dry_run, opts)?,
         Commands::ListProfiles => commands::list_profiles::run(&out, &cfg)?,
-        Commands::Report => commands::report::run(&out, &cfg, cli.dry_run)?,
+        Commands::Report => commands::report::run(&out, &cfg, cli.dry_run, opts)?,
         Commands::Completions { .. } => unreachable!(),
     }
     Ok(())

@@ -13,7 +13,10 @@ This tool **NEVER** extracts:
 - session cookies / cookie **values**  
 - `key4.db` / NSS credential material  
 
-It only reads **settings/prefs**, **permission defaults**, **extension inventories**, and **presence counts** for storage/service workers (not secret contents).
+It only reads specific keys from settings files (`Preferences`, `Local State`,
+`prefs.js`, `user.js`, `extensions.json`), and the size of storage directories.
+Site names in permission exceptions are **redacted by default**: you get counts
+per permission and state, and only `--show-sites` lists the sites.
 
 ## Profiles searched
 
@@ -38,18 +41,36 @@ browserprivacy --dry-run audit
 browserprivacy completions bash
 ```
 
-Global flags: `--json` `--verbose` `--quiet` `--config` `--dry-run` `--help` `--version`
+Global flags: `--json` `--verbose` `--quiet` `--config` `--dry-run` `--show-sites` `--help` `--version`
 
 ## What is checked
 
-- WebRTC / peerconnection related prefs  
-- DNS-over-HTTPS / TRR  
-- Proxy mode  
-- Cookie policy & third-party cookies  
-- Local storage **presence counts** (not values)  
-- Service worker-related entry counts  
-- Site permissions (camera / mic / location / notifications)  
-- Extension inventory  
+ - WebRTC IP handling (Chromium) / peerconnection prefs (Firefox)
+- Secure DNS: Chromium's browser-wide `Local State`, Firefox `network.trr.mode`
+- Proxy mode
+- Cookie policy and third-party cookies
+- Storage footprint: files and bytes of Local Storage, IndexedDB and service
+  worker storage. These are **sizes, not entry or registration counts**:
+  LevelDB/SQLite files do not map to sites.
+- Site permission defaults and per-permission exception counts (Chromium).
+  Firefox keeps permissions in `permissions.sqlite`, which is not opened, so
+  they are reported as unavailable.
+- Extension inventory
+
+### Reading results
+
+Every setting has one of three states (JSON field `state`):
+
+| state | meaning |
+|---|---|
+| `set` | found on disk, with `value`, `source` file and a plain-language `meaning` |
+| `not_set` | the key is absent, so the browser's built-in `default` applies |
+| `unavailable` | the source file was missing, unreadable or invalid, so the setting is **unknown** |
+
+`sources` lists each file and whether it was parsed. An invalid `Preferences`
+file is reported as such: it is not treated as an empty configuration, and
+no suggestion assumes a weak setting that could not be read. JSON output
+carries `schema_version: 2`.
 
 Plus **informational** remediation suggestions.
 
