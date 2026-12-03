@@ -8,6 +8,7 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 struct FullReport {
+    schema_version: u32,
     generated_at: String,
     disclaimer: String,
     profile_count: usize,
@@ -15,14 +16,19 @@ struct FullReport {
     summary_suggestions: Vec<String>,
 }
 
-pub fn run(out: &OutputOpts, cfg: &AppConfig, dry_run: bool) -> Result<()> {
+pub fn run(
+    out: &OutputOpts,
+    cfg: &AppConfig,
+    dry_run: bool,
+    opts: crate::profile::types::AuditOptions,
+) -> Result<()> {
     if dry_run {
         out.emit_or_human(&serde_json::json!({"dry_run": true}), || {
             "dry-run: would generate full privacy report (read-only)\n".into()
         })?;
         return Ok(());
     }
-    let audits = audit_all(cfg)?;
+    let audits = audit_all(cfg, opts)?;
     let mut summary = Vec::new();
     for a in &audits {
         summary.extend(a.suggestions.iter().cloned());
@@ -30,6 +36,7 @@ pub fn run(out: &OutputOpts, cfg: &AppConfig, dry_run: bool) -> Result<()> {
     summary.sort();
     summary.dedup();
     let report = FullReport {
+        schema_version: crate::profile::types::SCHEMA_VERSION,
         generated_at: Utc::now().to_rfc3339(),
         disclaimer:
             "Informational privacy audit only. Does not extract passwords, cookies, or tokens."
