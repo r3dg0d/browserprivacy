@@ -1,6 +1,6 @@
 [package]
 name = "browserprivacy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 authors = ["r3dg0d <r3dg0d@users.noreply.github.com>"]
 description = "Read-only privacy auditor for Chromium- and Firefox-family browser profiles on Linux"
@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+libc = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.5"

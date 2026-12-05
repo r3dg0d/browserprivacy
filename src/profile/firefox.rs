@@ -1,140 +1,128 @@
+//! Read-only audit of Firefox-family profiles (Firefox, LibreWolf, Zen,
+//! Floorp, Waterfox, Tor Browser, Mullvad Browser).
+//!
+//! Sources: `prefs.js`, `user.js`, `compatibility.ini`, `extensions.json`,
+//! `policies.json` and autoconfig. `logins.json`, `key4.db`,
+//! `cookies.sqlite` and `permissions.sqlite` are never opened.
+
+use super::checks::{firefox_checks, Ctx};
+use super::extensions;
+use super::policy;
+use super::resolve::{load_text, Layer, LayerKind, Resolver};
 use super::types::*;
+use super::version;
 use anyhow::Result;
 use regex::Regex;
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
-/// Load prefs.js/user.js, keeping "missing" and "unreadable" distinct.
-fn load_prefs(path: &Path, label: &str) -> (Option<HashMap<String, String>>, SourceStatus) {
-    match fs::read_to_string(path) {
-        Ok(c) => (
-            Some(parse_prefs_js(&c)),
-            SourceStatus::Parsed { file: label.into() },
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (None, SourceStatus::Missing { file: label.into() })
-        }
-        Err(e) => (
-            None,
-            SourceStatus::Unreadable {
-                file: label.into(),
-                error: e.to_string(),
-            },
-        ),
-    }
+fn pref_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)^\s*(user_pref|pref|lockPref|defaultPref|sticky_pref)\(\s*"([^"]+)"\s*,\s*(.+?)\s*\)\s*;"#,
+        )
+        .unwrap()
+    })
 }
 
-pub fn audit_firefox(profile: &ProfileRef, opts: AuditOptions) -> Result<ProfileAudit> {
-    let _ = opts;
+/// Parse `user_pref`/`pref`/`lockPref`/`defaultPref` calls: (function, key, value).
+/// String values lose their quotes; other values are kept verbatim.
+pub fn parse_pref_calls(content: &str) -> Vec<(String, String, String)> {
+    pref_re()
+        .captures_iter(content)
+        .map(|c| {
+            (
+                c[1].to_string(),
+                c[2].to_string(),
+                c[3].trim().trim_matches('"').to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Parse `user_pref("key", value);` lines.
+pub fn parse_prefs_js(content: &str) -> HashMap<String, String> {
+    parse_pref_calls(content)
+        .into_iter()
+        .filter(|(f, _, _)| f == "user_pref")
+        .map(|(_, k, v)| (k, v))
+        .collect()
+}
+
+pub fn defaults_known(browser_id: &str) -> bool {
+    browser_id.split(['-', '.']).next() == Some("firefox")
+}
+
+pub fn audit_firefox(profile: &ProfileRef, opts: &AuditOptions) -> Result<ProfileAudit> {
     let mut audit = ProfileAudit::new(profile);
     audit
         .notes
         .push("Read-only audit. logins.json, key4.db, cookies.sqlite and permissions.sqlite are never opened.".into());
 
-    let (prefs, prefs_status) = load_prefs(&profile.path.join("prefs.js"), "prefs.js");
-    let (user, user_status) = load_prefs(&profile.path.join("user.js"), "user.js");
+    let (prefs, prefs_status) = load_text(&profile.path.join("prefs.js"), "prefs.js");
+    let (user, user_status) = load_text(&profile.path.join("user.js"), "user.js");
     audit.sources = vec![prefs_status.clone(), user_status];
-    // prefs.js only lists values that differ from Firefox's defaults, so an
-    // absent key means "default" — but only if prefs.js itself was readable.
-    let get =
-        |key: &str, default: &str, meaning: &dyn Fn(&str) -> Option<&'static str>| -> Setting {
-            let found = user
-                .as_ref()
-                .and_then(|u| u.get(key).map(|v| (v, "user.js")))
-                .or_else(|| {
-                    prefs
-                        .as_ref()
-                        .and_then(|p| p.get(key).map(|v| (v, "prefs.js")))
-                });
-            match found {
-                Some((v, src)) => Setting::Set {
-                    key: key.into(),
-                    value: v.clone(),
-                    source: src.into(),
-                    meaning: meaning(v).map(str::to_string),
-                },
-                None if prefs.is_some() => Setting::NotSet {
-                    key: key.into(),
-                    default: default.into(),
-                },
-                None => Setting::Unavailable {
-                    reason: prefs_status.reason(),
-                },
-            }
-        };
 
-    audit.webrtc = match get(
-        "media.peerconnection.enabled",
-        "true (WebRTC enabled)",
-        &|v| {
-            Some(if v == "false" {
-                "WebRTC disabled"
-            } else {
-                "WebRTC enabled"
-            })
-        },
-    ) {
-        Setting::Set { value, .. } if value == "false" => {
-            get("media.peerconnection.enabled", "", &|_| {
-                Some("WebRTC disabled")
-            })
-        }
-        _ => get(
-            "media.peerconnection.ice.default_address_only",
-            "false (all interfaces may be used for ICE candidates)",
-            &|v| {
-                Some(if v == "true" {
-                    "only the default route's address is used"
-                } else {
-                    "all interfaces"
-                })
-            },
-        ),
+    let (ver, compat) = version::firefox(&profile.path);
+    audit.browser_version = ver;
+    let install = compat.as_deref().and_then(policy::firefox_install_dir);
+    let mut system_files: Vec<PathBuf> = vec![];
+    if defaults_known(&profile.browser_id) {
+        system_files.push(opts.sysroot.join("etc/firefox/policies/policies.json"));
+    }
+    let install_ok = install.as_ref().filter(|d| d.is_dir());
+    let mut pol = policy::load_firefox(&system_files, install_ok.map(|p| p.as_path()));
+    if install.is_some() && install_ok.is_none() {
+        pol.report.checked.push(
+            "installation directory from compatibility.ini is not accessible (e.g. Flatpak or removed); distribution policies and autoconfig not checked"
+                .into(),
+        );
+    }
+
+    let mut r = Resolver::default();
+    r.add_status(&prefs_status);
+    r.layers.extend(pol.layers.iter().cloned());
+    // user.js is applied at every start and wins over prefs.js.
+    if let Some(u) = &user {
+        r.layers.push(Layer::flat(
+            LayerKind::Profile,
+            "user.js",
+            parse_prefs_js(u),
+        ));
+    }
+    if let Some(p) = &prefs {
+        r.layers.push(Layer::flat(
+            LayerKind::Profile,
+            "prefs.js",
+            parse_prefs_js(p),
+        ));
+    }
+    audit.policies = pol.report;
+
+    let ctx = Ctx {
+        r: &r,
+        major: audit.browser_version.engine_major,
+        defaults_known: defaults_known(&profile.browser_id),
     };
-    audit.doh = get(
-        "network.trr.mode",
-        "0 (off unless enabled by region rollout)",
-        &|v| {
-            Some(match v {
-                "0" => "default/off",
-                "2" => "DoH first, fall back to system DNS",
-                "3" => "DoH only",
-                "5" => "explicitly off",
-                _ => return None,
-            })
-        },
-    );
-    audit.proxy = get(
-        "network.proxy.type",
-        "5 (use system proxy settings)",
-        &|v| {
-            Some(match v {
-                "0" => "no proxy",
-                "1" => "manual proxy",
-                "2" => "PAC URL",
-                "4" => "auto-detect",
-                "5" => "system settings",
-                _ => return None,
-            })
-        },
-    );
-    let cookie_meaning = |v: &str| -> Option<&'static str> {
-        Some(match v {
-            "0" => "accept all cookies",
-            "1" => "block all third-party cookies",
-            "2" => "block all cookies",
-            "3" => "block cookies from unvisited sites",
-            "4" => "block cross-site tracking cookies",
-            "5" => "Total Cookie Protection (partition third-party cookies)",
-            _ => return None,
-        })
+    audit.checks = firefox_checks(&ctx);
+    let checks = audit.checks.clone();
+    let get = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.setting.clone())
     };
-    audit.cookie_policy = get(
-        "network.cookie.cookieBehavior",
-        "5 (Total Cookie Protection)",
-        &cookie_meaning,
-    );
+    let pc = get("webrtc.enabled").unwrap_or(audit.webrtc.clone());
+    audit.webrtc = if pc.value() == Some("false") {
+        pc
+    } else {
+        get("webrtc.default_address_only").unwrap_or(pc)
+    };
+    audit.doh = get("dns.doh_mode").unwrap_or(audit.doh.clone());
+    audit.proxy = get("proxy.mode").unwrap_or(audit.proxy.clone());
+    audit.cookie_policy = get("cookies.behavior").unwrap_or(audit.cookie_policy.clone());
     audit.third_party_cookies = audit.cookie_policy.clone();
 
     audit.storage = StorageFootprint {
@@ -149,116 +137,58 @@ pub fn audit_firefox(profile: &ProfileRef, opts: AuditOptions) -> Result<Profile
         ),
         ..Permissions::default()
     };
-    audit.extensions = read_firefox_extensions(&profile.path);
-    audit.suggestions = firefox_suggestions(&audit);
+    let (exts, ext_err) = extensions::read_firefox(&profile.path, opts.show_sites);
+    if let Some(e) = ext_err {
+        audit
+            .notes
+            .push(format!("Extension inventory unavailable: {e}"));
+    }
+    audit.extensions = exts;
+    audit.extension_summary = extensions::summarize(&audit.extensions);
+    audit.suggestions = super::suggestions(&audit);
     Ok(audit)
-}
-
-/// Parse user_pref("key", value); lines.
-pub fn parse_prefs_js(content: &str) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let re = Regex::new(r#"user_pref\(\s*"([^"]+)"\s*,\s*(.+?)\s*\);"#).unwrap();
-    for cap in re.captures_iter(content) {
-        let key = cap[1].to_string();
-        let val = cap[2].trim().trim_matches('"').to_string();
-        map.insert(key, val);
-    }
-    map
-}
-
-fn read_firefox_extensions(profile: &Path) -> Vec<ExtensionInfo> {
-    let path = profile.join("extensions.json");
-    let Ok(content) = fs::read_to_string(path) else {
-        return vec![];
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return vec![];
-    };
-    let mut out = Vec::new();
-    if let Some(addons) = v.get("addons").and_then(|a| a.as_array()) {
-        for a in addons {
-            let id = a
-                .get("id")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            if id.is_empty() {
-                continue;
-            }
-            // Skip themes optionally? include all
-            out.push(ExtensionInfo {
-                id,
-                name: a
-                    .get("defaultLocale")
-                    .and_then(|d| d.get("name"))
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string)
-                    .or_else(|| a.get("name").and_then(|x| x.as_str()).map(str::to_string)),
-                version: a
-                    .get("version")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string),
-                enabled: a.get("active").and_then(|x| x.as_bool()),
-            });
-        }
-    }
-    out
-}
-
-fn firefox_suggestions(a: &ProfileAudit) -> Vec<String> {
-    let mut s = Vec::new();
-    if let Setting::Unavailable { reason } = &a.webrtc {
-        s.push(format!("Settings could not be checked: {reason}"));
-        return s;
-    }
-    match (&a.webrtc, a.webrtc.value()) {
-        (Setting::Set { key, .. }, Some("false")) if key.ends_with("enabled") => {}
-        (_, Some("true")) => {}
-        _ => s.push(
-            "WebRTC may reveal local and public addresses; set media.peerconnection.ice.default_address_only=true \
-             (or media.peerconnection.enabled=false if you do not need WebRTC)."
-                .into(),
-        ),
-    }
-    match a.doh.value() {
-        Some("2") | Some("3") => {}
-        _ => s.push("DNS-over-HTTPS is not enforced; set network.trr.mode to 3 (or 2) unless your VPN handles DNS.".into()),
-    }
-    if matches!(a.cookie_policy.value(), Some("0") | Some("3")) {
-        s.push("Cookie policy allows cross-site tracking; use Total Cookie Protection (cookieBehavior 5).".into());
-    }
-    if !a.extensions.is_empty() {
-        s.push(format!(
-            "{} add-on(s) installed; remove any you do not use.",
-            a.extensions.len()
-        ));
-    }
-    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn pref(dir: &std::path::Path, id: &str) -> ProfileRef {
+        ProfileRef {
+            browser: "Firefox".into(),
+            family: BrowserFamily::Firefox,
+            name: "x".into(),
+            path: dir.to_path_buf(),
+            id: format!("{id}/x"),
+            browser_id: id.into(),
+            root: dir.to_path_buf(),
+        }
+    }
+
+    fn opts(sys: &std::path::Path) -> AuditOptions {
+        AuditOptions {
+            show_sites: false,
+            sysroot: sys.to_path_buf(),
+        }
+    }
 
     #[test]
     fn missing_prefs_is_unavailable_absent_key_is_default() {
         let d = tempfile::tempdir().unwrap();
-        let p = ProfileRef {
-            browser: "Firefox".into(),
-            family: BrowserFamily::Firefox,
-            name: "x".into(),
-            path: d.path().to_path_buf(),
-        };
-        let a = audit_firefox(&p, AuditOptions::default()).unwrap();
+        let sys = tempfile::tempdir().unwrap();
+        let p = pref(d.path(), "firefox");
+        let a = audit_firefox(&p, &opts(sys.path())).unwrap();
         assert!(matches!(a.webrtc, Setting::Unavailable { .. }));
         assert!(matches!(a.sources[0], SourceStatus::Missing { .. }));
+        assert!(a.browser_version.unavailable.is_some());
 
         fs::write(
             d.path().join("prefs.js"),
             "user_pref(\"network.trr.mode\", 3);\n",
         )
         .unwrap();
-        let a = audit_firefox(&p, AuditOptions::default()).unwrap();
+        let a = audit_firefox(&p, &opts(sys.path())).unwrap();
         assert!(matches!(a.cookie_policy, Setting::NotSet { .. }));
         assert_eq!(a.doh.value(), Some("3"));
         assert!(!a.suggestions.iter().any(|s| s.contains("DNS-over-HTTPS")));
@@ -270,6 +200,7 @@ mod tests {
 user_pref("media.peerconnection.enabled", false);
 user_pref("network.trr.mode", 2);
 user_pref("network.cookie.cookieBehavior", 5);
+lockPref("x.y", "z");
 "#;
         let m = parse_prefs_js(content);
         assert_eq!(
@@ -277,5 +208,69 @@ user_pref("network.cookie.cookieBehavior", 5);
             Some("false")
         );
         assert_eq!(m.get("network.trr.mode").map(|s| s.as_str()), Some("2"));
+        assert!(!m.contains_key("x.y"));
+        let calls = parse_pref_calls(content);
+        assert_eq!(calls.last().unwrap().0, "lockPref");
+        assert_eq!(calls.last().unwrap().2, "z");
+    }
+
+    #[test]
+    fn user_js_wins_and_system_policy_wins_over_both() {
+        let d = tempfile::tempdir().unwrap();
+        let sys = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("prefs.js"),
+            "user_pref(\"network.trr.mode\", 5);\nuser_pref(\"network.cookie.cookieBehavior\", 0);\n",
+        )
+        .unwrap();
+        fs::write(
+            d.path().join("user.js"),
+            "user_pref(\"network.trr.mode\", 2);\n",
+        )
+        .unwrap();
+        fs::write(
+            d.path().join("compatibility.ini"),
+            "[Compatibility]\nLastVersion=128.0_1/1\n",
+        )
+        .unwrap();
+        let p = pref(d.path(), "firefox");
+        let a = audit_firefox(&p, &opts(sys.path())).unwrap();
+        assert_eq!(a.doh.value(), Some("2"));
+        match &a.doh {
+            Setting::Set { source, .. } => assert_eq!(source, "user.js"),
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            a.check("cookies.behavior").unwrap().assessment,
+            Assessment::Weak
+        );
+
+        let pdir = sys.path().join("etc/firefox/policies");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("policies.json"),
+            r#"{"policies":{"Cookies":{"Behavior":"reject-tracker-and-partition-foreign"}}}"#,
+        )
+        .unwrap();
+        let a = audit_firefox(&p, &opts(sys.path())).unwrap();
+        match &a.cookie_policy {
+            Setting::Set {
+                source,
+                policy,
+                overridden_value,
+                ..
+            } => {
+                assert_eq!(source, "policy");
+                assert_eq!(policy.as_deref(), Some("Cookies"));
+                assert_eq!(overridden_value.as_deref(), Some("0"));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(a.policies.policies[0].name, "Cookies");
+
+        // Forks do not read /etc/firefox/policies.
+        let lw = pref(d.path(), "librewolf");
+        let a = audit_firefox(&lw, &opts(sys.path())).unwrap();
+        assert_eq!(a.cookie_policy.value(), Some("0"));
     }
 }

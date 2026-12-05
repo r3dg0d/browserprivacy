@@ -1,206 +1,120 @@
 //! Read-only audit of Chromium-family profiles.
 //!
-//! Sources: `<profile>/Preferences` (per-profile) and `<user-data>/Local
-//! State` (browser-wide, holds the secure-DNS setting). Only specific keys
-//! are read; nothing else from these files is copied into the output.
+//! Sources: `<profile>/Preferences` (per-profile), `<user-data>/Local
+//! State` (browser-wide: secure DNS, metrics), `<user-data>/Last Version`,
+//! enterprise policy files, and extension manifests. Only specific keys are
+//! read; nothing else from these files is copied into the output.
 //! Credential stores (Login Data, Cookies, Web Data) are never opened.
 
+use super::checks::{chromium_checks, content_setting_meaning, Ctx};
+use super::extensions;
+use super::policy;
+use super::resolve::{json_path, load_json, Layer, LayerKind, Resolver};
 use super::types::*;
+use super::version;
 use anyhow::Result;
 use serde_json::Value;
-use std::fs;
 use std::path::Path;
 
-/// Read and parse a JSON file, distinguishing missing, unreadable and invalid.
-fn load_json(path: &Path, label: &str) -> (Option<Value>, SourceStatus) {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) if v.is_object() => (Some(v), SourceStatus::Parsed { file: label.into() }),
-            Ok(_) => (
-                None,
-                SourceStatus::Invalid {
-                    file: label.into(),
-                    error: "top level is not a JSON object".into(),
-                },
-            ),
-            Err(e) => (
-                None,
-                SourceStatus::Invalid {
-                    file: label.into(),
-                    error: e.to_string(),
-                },
-            ),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (None, SourceStatus::Missing { file: label.into() })
-        }
-        Err(e) => (
-            None,
-            SourceStatus::Unreadable {
-                file: label.into(),
-                error: e.to_string(),
-            },
-        ),
-    }
-}
-
-fn json_path<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.').try_fold(v, |cur, part| cur.get(part))
-}
-
-fn scalar(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Look up `key` in a parsed source; absent keys become `NotSet` with the
-/// documented default, and an unparsed source makes the result `Unavailable`.
-fn setting(
-    src: Option<&Value>,
-    status: &SourceStatus,
-    key: &str,
-    default: &str,
-    meaning: impl Fn(&Value) -> Option<String>,
-) -> Setting {
-    let Some(v) = src else {
-        return Setting::Unavailable {
-            reason: status.reason(),
-        };
-    };
-    match json_path(v, key) {
-        Some(val) => Setting::Set {
-            key: key.into(),
-            value: scalar(val),
-            source: match status {
-                SourceStatus::Parsed { file } => file.clone(),
-                _ => String::new(),
-            },
-            meaning: meaning(val),
-        },
-        None => Setting::NotSet {
-            key: key.into(),
-            default: default.into(),
-        },
-    }
-}
-
-fn content_setting_meaning(v: &Value) -> Option<String> {
-    Some(
-        match v.as_i64()? {
-            0 => "default",
-            1 => "allow",
-            2 => "block",
-            3 => "ask",
-            4 => "session only",
-            5 => "detect important content",
-            _ => return None,
-        }
-        .into(),
+/// Browsers known to keep upstream Chromium defaults for the checked keys.
+pub fn defaults_known(browser_id: &str) -> bool {
+    matches!(
+        browser_id.split(['-', '.']).next().unwrap_or(""),
+        "chromium" | "chrome" | "edge" | "cft"
     )
 }
 
-pub fn audit_chromium(profile: &ProfileRef, opts: AuditOptions) -> Result<ProfileAudit> {
+pub fn audit_chromium(profile: &ProfileRef, opts: &AuditOptions) -> Result<ProfileAudit> {
     let mut audit = ProfileAudit::new(profile);
     audit
         .notes
         .push("Read-only audit. Login Data, Cookies and Web Data are never opened.".into());
 
     let (prefs, prefs_status) = load_json(&profile.path.join("Preferences"), "Preferences");
-    let local_state_path = profile.path.parent().map(|p| p.join("Local State"));
-    let (local, local_status) = match &local_state_path {
-        Some(p) => load_json(p, "Local State"),
-        None => (
-            None,
-            SourceStatus::Missing {
-                file: "Local State".into(),
-            },
-        ),
+    let user_data = if profile.root.as_os_str().is_empty() {
+        profile
+            .path
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .to_path_buf()
+    } else {
+        profile.root.clone()
     };
+    let (local, local_status) = load_json(&user_data.join("Local State"), "Local State");
     audit.sources = vec![prefs_status.clone(), local_status.clone()];
-    let p = prefs.as_ref();
 
-    audit.webrtc = setting(
-        p,
-        &prefs_status,
-        "webrtc.ip_handling_policy",
-        "default (local IPs hidden behind mDNS; public IP exposed via STUN)",
-        |v| {
-            Some(
-                match v.as_str()? {
-                    "default" => "all interfaces; local IPs obfuscated with mDNS",
-                    "default_public_and_private_interfaces" => {
-                        "default route, public and private addresses"
-                    }
-                    "default_public_interface_only" => "default route, public address only",
-                    "disable_non_proxied_udp" => "UDP only through a proxy (strictest)",
-                    _ => return None,
-                }
-                .into(),
-            )
-        },
+    let pol = policy::load_chromium(policy::chromium_policy_dirs(
+        &profile.browser_id,
+        &opts.sysroot,
+    ));
+    let mut r = Resolver::default();
+    r.add_status(&prefs_status);
+    r.add_status(&local_status);
+    r.layers.extend(pol.layers.iter().cloned());
+    if let Some(p) = &prefs {
+        r.layers
+            .push(Layer::json(LayerKind::Profile, "Preferences", p.clone()));
+    }
+    if let Some(l) = &local {
+        r.layers
+            .push(Layer::json(LayerKind::Profile, "Local State", l.clone()));
+    }
+    audit.policies = pol.report;
+
+    audit.browser_version = version::chromium(
+        &user_data,
+        prefs
+            .as_ref()
+            .and_then(|p| json_path(p, "extensions.last_chrome_version"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
     );
-    audit.doh = setting(
-        local.as_ref(),
-        &local_status,
-        "dns_over_https.mode",
-        "automatic (upgrade to DoH when the system resolver supports it)",
-        |v| {
-            Some(
-                match v.as_str()? {
-                    "off" => "secure DNS off",
-                    "automatic" => "use DoH when the current resolver supports it",
-                    "secure" => "always use the configured DoH provider",
-                    _ => return None,
-                }
-                .into(),
-            )
-        },
-    );
-    audit.proxy = setting(
-        p,
-        &prefs_status,
-        "proxy.mode",
-        "system proxy settings",
-        |_| None,
-    );
-    audit.cookie_policy = setting(
-        p,
-        &prefs_status,
-        "profile.default_content_setting_values.cookies",
-        "allow",
-        content_setting_meaning,
-    );
-    audit.third_party_cookies = match setting(p, &prefs_status, "profile.cookie_controls_mode", "", |v| {
-        Some(
-            match v.as_i64()? {
-                0 => "third-party cookies allowed",
-                1 => "third-party cookies blocked",
-                2 => "third-party cookies blocked in incognito only",
-                _ => return None,
-            }
-            .into(),
-        )
-    }) {
-        Setting::NotSet { .. } => setting(
-            p,
-            &prefs_status,
-            "profile.block_third_party_cookies",
-            "depends on browser and version (Chrome allows third-party cookies by default; some forks block them)",
-            |v| v.as_bool().map(|b| if b { "blocked" } else { "allowed" }.into()),
-        ),
-        other => other,
+    let ctx = Ctx {
+        r: &r,
+        major: audit.browser_version.engine_major,
+        defaults_known: defaults_known(&profile.browser_id),
     };
+    audit.checks = chromium_checks(&ctx);
+    let checks = audit.checks.clone();
+    let get = |id: &str| {
+        checks
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.setting.clone())
+    };
+    audit.webrtc = get("webrtc.ip_handling").unwrap_or(audit.webrtc.clone());
+    audit.doh = get("dns.doh_mode").unwrap_or(audit.doh.clone());
+    audit.proxy = get("proxy.mode").unwrap_or(audit.proxy.clone());
+    audit.cookie_policy = get("cookies.default").unwrap_or(audit.cookie_policy.clone());
+    audit.third_party_cookies =
+        get("cookies.third_party").unwrap_or(audit.third_party_cookies.clone());
 
     audit.storage = StorageFootprint {
         local_storage: DirStats::of(&profile.path.join("Local Storage")),
         indexed_db: DirStats::of(&profile.path.join("IndexedDB")),
         service_worker: DirStats::of(&profile.path.join("Service Worker")),
     };
-    audit.permissions = permissions(p, &prefs_status, opts);
-    audit.extensions = read_extensions(&profile.path, p);
-    audit.suggestions = suggestions(&audit);
+    audit.permissions = permissions(&r, prefs.as_ref(), &prefs_status, opts);
+
+    // Some builds keep extension settings in "Secure Preferences"; only
+    // `extensions.settings` is taken from it.
+    let ext_src = match prefs
+        .as_ref()
+        .and_then(|p| json_path(p, "extensions.settings"))
+        .and_then(Value::as_object)
+    {
+        Some(m) if !m.is_empty() => prefs.clone(),
+        _ => load_json(
+            &profile.path.join("Secure Preferences"),
+            "Secure Preferences",
+        )
+        .0
+        .filter(|v| json_path(v, "extensions.settings").is_some())
+        .or(prefs.clone()),
+    };
+    audit.extensions = extensions::read_chromium(&profile.path, ext_src.as_ref(), opts.show_sites);
+    audit.extension_summary = extensions::summarize(&audit.extensions);
+    audit.suggestions = super::suggestions(&audit);
 
     for forbidden in ["Login Data", "Cookies", "Web Data"] {
         if profile.path.join(forbidden).exists() {
@@ -212,14 +126,20 @@ pub fn audit_chromium(profile: &ProfileRef, opts: AuditOptions) -> Result<Profil
     Ok(audit)
 }
 
-const PERMS: [(&str, &str); 4] = [
+const PERMS: [(&str, &str); 5] = [
     ("media_stream_camera", "camera"),
     ("media_stream_mic", "microphone"),
     ("geolocation", "location"),
     ("notifications", "notifications"),
+    ("cookies", "cookies"),
 ];
 
-fn permissions(prefs: Option<&Value>, status: &SourceStatus, opts: AuditOptions) -> Permissions {
+fn permissions(
+    r: &Resolver,
+    prefs: Option<&Value>,
+    status: &SourceStatus,
+    opts: &AuditOptions,
+) -> Permissions {
     let Some(v) = prefs else {
         return Permissions {
             unavailable: Some(status.reason()),
@@ -232,16 +152,17 @@ fn permissions(prefs: Option<&Value>, status: &SourceStatus, opts: AuditOptions)
         ..Permissions::default()
     };
     for (key, label) in PERMS {
-        out.defaults.push(PermissionDefault {
-            permission: label.into(),
-            setting: setting(
-                Some(v),
-                status,
-                &format!("profile.default_content_setting_values.{key}"),
-                "ask",
-                content_setting_meaning,
-            ),
-        });
+        if label != "cookies" {
+            out.defaults.push(PermissionDefault {
+                permission: label.into(),
+                setting: r.resolve(
+                    &format!("profile.default_content_setting_values.{key}"),
+                    "Preferences",
+                    "ask",
+                    &content_setting_meaning,
+                ),
+            });
+        }
         let mut c = PermissionCounts {
             permission: label.into(),
             ..Default::default()
@@ -264,7 +185,7 @@ fn permissions(prefs: Option<&Value>, status: &SourceStatus, opts: AuditOptions)
                         site: site.clone(),
                         permission: label.into(),
                         state: s
-                            .and_then(|n| content_setting_meaning(&Value::from(n)))
+                            .and_then(|n| content_setting_meaning(&n.to_string()))
                             .unwrap_or_else(|| "unknown".into()),
                     });
                 }
@@ -275,120 +196,21 @@ fn permissions(prefs: Option<&Value>, status: &SourceStatus, opts: AuditOptions)
     out
 }
 
-fn read_extensions(profile: &Path, prefs: Option<&Value>) -> Vec<ExtensionInfo> {
-    let mut out = Vec::new();
-    let settings = prefs
-        .and_then(|p| json_path(p, "extensions.settings"))
-        .and_then(Value::as_object);
-    if let Some(settings) = settings {
-        for (id, meta) in settings {
-            let manifest = meta.get("manifest");
-            out.push(ExtensionInfo {
-                id: id.clone(),
-                name: manifest
-                    .and_then(|m| m.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                version: manifest
-                    .and_then(|m| m.get("version"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                // `state` is absent in newer versions; disable reasons are authoritative there.
-                enabled: meta
-                    .get("state")
-                    .and_then(Value::as_u64)
-                    .map(|s| s == 1)
-                    .or_else(|| {
-                        meta.get("disable_reasons").map(|r| {
-                            r.as_u64() == Some(0) || r.as_array().is_some_and(|a| a.is_empty())
-                        })
-                    }),
-            });
-        }
-    }
-    if out.is_empty() {
-        if let Ok(rd) = fs::read_dir(profile.join("Extensions")) {
-            for ent in rd.flatten() {
-                if ent.file_type().is_ok_and(|t| t.is_dir()) {
-                    out.push(ExtensionInfo {
-                        id: ent.file_name().to_string_lossy().into(),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
-}
-
-fn suggestions(a: &ProfileAudit) -> Vec<String> {
-    let mut s = Vec::new();
-    let unknown = |what: &str, st: &Setting| {
-        if let Setting::Unavailable { reason } = st {
-            Some(format!("{what} could not be checked: {reason}"))
-        } else {
-            None
-        }
-    };
-    for (what, st) in [
-        ("WebRTC IP handling", &a.webrtc),
-        ("Secure DNS", &a.doh),
-        ("Third-party cookies", &a.third_party_cookies),
-    ] {
-        if let Some(m) = unknown(what, st) {
-            s.push(m);
-        }
-    }
-    match a.webrtc.value() {
-        Some("disable_non_proxied_udp") | Some("default_public_interface_only") => {}
-        _ if matches!(a.webrtc, Setting::Unavailable { .. }) => {}
-        _ => s.push(
-            "WebRTC can expose your public IP through STUN even with a proxy. Set the WebRtcIPHandling policy to \
-             'disable_non_proxied_udp' if you route traffic through a proxy (a VPN tunnel already covers it)."
-                .into(),
-        ),
-    }
-    match a.doh.value() {
-        Some("off") => s.push("Secure DNS is off; enable it (Settings → Privacy and security → Security) unless your VPN handles DNS.".into()),
-        None if matches!(a.doh, Setting::NotSet { .. }) => {
-            s.push("Secure DNS is on its default 'automatic' mode; choose a provider ('secure') if you want it enforced.".into())
-        }
-        _ => {}
-    }
-    let tp_allowed = match &a.third_party_cookies {
-        Setting::Set { value, key, .. } if key.ends_with("cookie_controls_mode") => value == "0",
-        Setting::Set { value, .. } => value == "false",
-        Setting::NotSet { .. } => true,
-        Setting::Unavailable { .. } => false,
-    };
-    if tp_allowed {
-        s.push("Third-party cookies may be allowed; block them in Settings → Privacy and security → Third-party cookies.".into());
-    }
-    let allowed: u64 = a.permissions.exceptions.iter().map(|c| c.allowed).sum();
-    if allowed > 0 {
-        s.push(format!("{allowed} site(s) hold camera/mic/location/notification permission; review them in Settings → Site settings."));
-    }
-    if !a.extensions.is_empty() {
-        s.push(format!(
-            "{} extension(s) installed; remove any you do not use.",
-            a.extensions.len()
-        ));
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
-    fn profile(dir: &Path) -> ProfileRef {
+    fn profile(dir: &Path, browser_id: &str) -> ProfileRef {
         ProfileRef {
             browser: "Chromium".into(),
             family: BrowserFamily::Chromium,
             name: "Default".into(),
             path: dir.to_path_buf(),
+            id: format!("{browser_id}/Default"),
+            browser_id: browser_id.into(),
+            root: dir.parent().unwrap().to_path_buf(),
         }
     }
 
@@ -405,12 +227,20 @@ mod tests {
         root
     }
 
-    fn run(root: &TempDir, show_sites: bool) -> ProfileAudit {
+    fn run_with(root: &TempDir, show_sites: bool, browser: &str, sysroot: &Path) -> ProfileAudit {
         audit_chromium(
-            &profile(&root.path().join("Default")),
-            AuditOptions { show_sites },
+            &profile(&root.path().join("Default"), browser),
+            &AuditOptions {
+                show_sites,
+                sysroot: sysroot.to_path_buf(),
+            },
         )
         .unwrap()
+    }
+
+    fn run(root: &TempDir, show_sites: bool) -> ProfileAudit {
+        let empty = TempDir::new().unwrap();
+        run_with(root, show_sites, "chromium", empty.path())
     }
 
     #[test]
@@ -432,6 +262,10 @@ mod tests {
             .suggestions
             .iter()
             .any(|s| s.contains("could not be checked")));
+        assert_eq!(
+            a.check("webrtc.ip_handling").unwrap().assessment,
+            Assessment::Unknown
+        );
     }
 
     #[test]
@@ -528,5 +362,67 @@ mod tests {
         let root = setup(Some("[1,2,3]"), None);
         let a = run(&root, false);
         assert!(matches!(a.sources[0], SourceStatus::Invalid { .. }));
+    }
+
+    #[test]
+    fn managed_policy_overrides_profile_and_unknown_prefs() {
+        let root = setup(
+            Some(
+                r#"{"webrtc":{"ip_handling_policy":"default"},"profile":{"cookie_controls_mode":0}}"#,
+            ),
+            Some(r#"{"dns_over_https":{"mode":"off"}}"#),
+        );
+        fs::write(root.path().join("Last Version"), "131.0.1.2\n").unwrap();
+        let sys = TempDir::new().unwrap();
+        let m = sys.path().join("etc/chromium/policies/managed");
+        fs::create_dir_all(&m).unwrap();
+        fs::write(
+            m.join("p.json"),
+            r#"{"WebRtcIPHandling":"disable_non_proxied_udp","BlockThirdPartyCookies":true,"DnsOverHttpsMode":"secure","DnsOverHttpsTemplates":"https://doh.example/id-123/dns-query"}"#,
+        )
+        .unwrap();
+        let a = run_with(&root, false, "helium", sys.path());
+        assert_eq!(a.browser_version.engine_major, Some(131));
+        match &a.webrtc {
+            Setting::Set {
+                source,
+                policy,
+                overridden_value,
+                value,
+                ..
+            } => {
+                assert_eq!(source, "policy");
+                assert_eq!(value, "disable_non_proxied_udp");
+                assert_eq!(policy.as_deref(), Some("WebRtcIPHandling"));
+                assert_eq!(overridden_value.as_deref(), Some("default"));
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(a.third_party_cookies.value(), Some("1"));
+        assert_eq!(a.doh.value(), Some("secure"));
+        let prov = a.check("dns.doh_provider").unwrap();
+        assert_eq!(prov.setting.value(), Some("doh.example"));
+        assert!(!serde_json::to_string(&a).unwrap().contains("id-123"));
+        assert_eq!(a.policies.policies.len(), 4);
+        assert!(!a
+            .suggestions
+            .iter()
+            .any(|s| s.contains("Secure DNS is off")));
+    }
+
+    #[test]
+    fn fork_defaults_are_not_judged() {
+        let root = setup(Some("{}"), Some("{}"));
+        let sys = TempDir::new().unwrap();
+        let a = run_with(&root, false, "brave", sys.path());
+        assert_eq!(
+            a.check("cookies.third_party").unwrap().assessment,
+            Assessment::Info
+        );
+        let c = run_with(&root, false, "chrome", sys.path());
+        assert_eq!(
+            c.check("cookies.third_party").unwrap().assessment,
+            Assessment::Default
+        );
     }
 }
