@@ -5,15 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-09
 
 ### Security
+
 - Update serde_json to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650,
   RUSTSEC-2026-0659) and serde to 1.0.230. Lockfile-only change.
 
-## [0.2.0] - 2026-12-04
-
 ### Changed (breaking)
+
 - `report --json` now emits the suite's `privsec.report/v1` envelope with
   per-profile findings (stable ids `browser.<check>:<profile id>`) and a
   `profiles` summary. The old browserprivacy-specific report object is gone.
@@ -24,12 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Brave is looked for at `~/.config/BraveSoftware/Brave-Browser` (the real
   location) as well as the old `~/.config/brave-browser`.
 
-### Unchanged for consumers
-- `audit --json` is still a JSON array of per-profile audits with
-  `schema_version: 2`. All additions are new fields, so opsec-check (which
-  accepts schema_version 2) needs no update.
-
 ### Added
+
 - Discovery of Chrome beta/dev, Chrome for Testing, Edge beta/dev, Vivaldi
   snapshot, LibreWolf (XDG), Zen, Floorp, Tor Browser and Mullvad Browser
   layouts, more Flatpak apps, unknown Chromium user-data dirs under
@@ -56,8 +52,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `docs/json.md` documenting all JSON shapes for widget authors.
 - Exit codes: 2 for usage errors, 3 for `report` attention.
 
+- `--show-sites`.
+- `sources` (per-file parse status) and plain-language `meaning` for values.
+- JSON `schema_version: 2`.
 
 ### Fixed
+
 - Invalid Chromium `Preferences` JSON was silently treated as an empty
   object, so every setting looked "not configured". Settings are now
   `unavailable` with the parse error, and suggestions don't assume weak
@@ -76,10 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Firefox: a missing `prefs.js` looked like all-default settings; service
   workers were "counted" by matching `sw` in file names.
 
-### Added
-- `--show-sites`.
-- `sources` (per-file parse status) and plain-language `meaning` for values.
-- JSON `schema_version: 2`.
+### Unchanged for consumers
+
+- `audit --json` is still a JSON array of per-profile audits with
+  `schema_version: 2`. All additions are new fields, so opsec-check (which
+  accepts schema_version 2) needs no update.
 
 ## [0.1.0] - 2026-09-21
 
